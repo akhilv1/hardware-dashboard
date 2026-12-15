@@ -47,7 +47,7 @@ def build(version, output):
         (payload/'scripts').mkdir()
         for name,path in scripts.items():shutil.copyfile(path,payload/'scripts'/name)
         assets={str(p.relative_to(payload)):str(p.relative_to(payload)) for p in (payload/'assets').rglob('*') if p.is_file()}
-        common=('system_events.py','storage_collect.py','storage_topology.py','storage_breakdown.py','storage_index.py','portainer_collect.py','export_history.py')
+        common=('system_events.py','storage_collect.py','storage_topology.py','storage_breakdown.py','storage_index.py','portainer_collect.py','runner_collect.py','export_history.py')
         mapping=lambda names:{name:'scripts/'+name for name in names}
         mac={**assets, 'index.html':'macpro/index.html', **mapping(('memory_api.py',)+common)}
         linux={**assets, 'index.html':'linux/index.html', **mapping(('linux_api.py','linux_telemetry.py')+common)}
