@@ -18,6 +18,8 @@ The separate Proxmox collector runs as root because local Proxmox inventory/gues
 
 ## Data privacy and backups
 
+The page keeps its last API responses in the browser's Cache Storage for this origin, so the next visit can draw at once. These copies are kept for up to seven days. The authenticated Updates API is never saved. On a shared computer, clear site data, or run `chassisDeckCache.clear()` in the browser console.
+
 The GitHub runner collector is the only collector that reads container logs. It keeps only lines that match three fixed runner-listener patterns (job start, job result and the listening heartbeat), and stores only the job name, the result and timestamps. Everything else a job prints is dropped without being stored. See [dashboard/RUNNERS.md](dashboard/RUNNERS.md).
 
 General journal message bodies are omitted by default. Timestamps, unit names, severity and structured reboot/UPS/SMART events remain visible. For a private installation only, `NEOFAND_INCLUDE_JOURNAL_MESSAGES=1` enables best-effort-redacted message bodies. Redaction cannot reliably recognize arbitrary secrets. Treat opted-in logs as confidential and re-run the event collector after disabling the option; historical backups may retain old content.

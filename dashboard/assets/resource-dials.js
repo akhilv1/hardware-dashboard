@@ -139,4 +139,6 @@
     try{await Promise.all([read('memory','/hardware/api/host-memory',2000),read('storage','/hardware/api/host-storage',30000),...(window.neofandHostInfo?.proxmox_available?[read('proxmox','/hardware/api/proxmox',30000)]:[])]);paint();}finally{busy=false;if(window.neofandHostInfo?.proxmox_available&&!cache.proxmox)window.neofandResourcesUpdate(last);}
   };
   document.addEventListener('DOMContentLoaded',()=>{if(typeof state!=='undefined')window.neofandResourcesUpdate(state.latest);});
+  // Saved readings shown at startup: re-read live ones as soon as they are in.
+  window.addEventListener('chassisdeck:fresh',()=>{for(const item of Object.values(cache))item.attempt=0;});
 })();

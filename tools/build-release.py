@@ -10,6 +10,24 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+
+ASSET_REF = re.compile(r'(/hardware/assets/([A-Za-z0-9_./-]+?))\?v=[A-Za-z0-9._-]*')
+
+def stamp_asset_versions(page, assets_dir):
+    """Replace each /hardware/assets/<file>?v=<label> in a page with the file's content hash.
+
+    Browsers keep versioned assets for a year (see the Caddyfiles), so the version
+    must change whenever the content does; a hand-written label can be forgotten.
+    References to files outside the bundle keep their label.
+    """
+    root = Path(assets_dir).resolve()
+    def replace(match):
+        target = (root / match.group(2)).resolve()
+        if root not in target.parents or not target.is_file():
+            return match.group(0)
+        return match.group(1) + '?v=' + hashlib.sha256(target.read_bytes()).hexdigest()[:12]
+    text = Path(page).read_text()
+    Path(page).write_text(ASSET_REF.sub(replace, text))
 REPOSITORY = 'akhilv1/hardware-dashboard'
 
 def build(version, output):
@@ -37,6 +55,8 @@ def build(version, output):
             shutil.copyfile(ROOT/'dashboard/linux'/name, payload/'assets'/name)
         library=(payload/'assets/gpu-library/index.html').read_text()
         (payload/'p620/gpu-library.html').write_text(library.replace('<html lang="en">','<html lang="en" data-platform="lenovo-p620">',1))
+        for page in (payload/'macpro/index.html', payload/'linux/index.html'):
+            stamp_asset_versions(page, payload/'assets')
         metadata=dict(repository=REPOSITORY, version=version, commit=commit, branch=version,
                       pr_number=None, dirty=False)
         (payload/'assets/build-info.json').write_text(json.dumps(metadata,indent=2)+'\n')
