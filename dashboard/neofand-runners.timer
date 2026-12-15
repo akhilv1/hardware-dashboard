@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh the hardware dashboard GitHub runner utilization
+[Timer]
+OnBootSec=25s
+OnUnitActiveSec=30s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

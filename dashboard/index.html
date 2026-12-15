@@ -313,6 +313,8 @@
 <script src="/hardware/assets/resource-dials.js?v=20261215-ssd" defer></script>
 <link rel="stylesheet" href="/hardware/assets/portainer.css?v=20261105-1">
 <script src="/hardware/assets/portainer.js?v=20261105-1" defer></script>
+<link rel="stylesheet" href="/hardware/assets/runners.css?v=20261215-1">
+<script src="/hardware/assets/runners.js?v=20261215-1" defer></script>
 <link rel="stylesheet" href="/hardware/assets/updates.css?v=1">
 <script src="/hardware/assets/updates.js?v=1" defer></script>
 </head>
@@ -335,6 +337,7 @@
     <div class="grp">Monitoring</div>
     <a data-tab="overview" class="sel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9"/><rect x="14" y="3" width="7" height="5"/><rect x="14" y="12" width="7" height="9"/><rect x="3" y="16" width="7" height="5"/></svg>Dashboard</a>
     <a data-tab="portainer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h15c1.2 0 2-.4 2.6-1.1-.4-1-.3-2 .3-3 1.2.6 1.8 1.4 2 2.5H23c-.4 1.7-1.7 2.6-3.5 2.8C18 18 14.7 20 9 20c-4.5 0-7-2.8-7-8Z"/><path d="M4 8h3v4H4zM8 8h3v4H8zM12 8h3v4h-3zM12 4h3v4h-3zM16 8h3v4h-3z"/><circle cx="5.5" cy="14.5" r=".5" fill="currentColor" stroke="none"/></svg>Portainer</a>
+    <a data-tab="runners"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="12" r="2.2"/><path d="M6 8.2v7.6M8 6.8c5 0 5 5.2 7.8 5.2"/></svg>Runners</a>
     <a data-tab="power"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>Power zones</a>
     <a data-tab="thermal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M10 13V5a2 2 0 1 1 4 0v8a4 4 0 1 1-4 0z"/></svg>Thermal</a>
     <a data-tab="sensors"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v10"/><circle cx="12" cy="17" r="4"/></svg>Sensors</a>
@@ -371,6 +374,7 @@
     </div>
 
     <div id="tab-portainer" class="grid" hidden><section class="card wide"><h2>Portainer</h2><div class="body"><div class="portainer-heading"><p id="portainer-status" class="portainer-status">Loading container inventory…</p><a id="portainer-open" href="/portainer/" target="_blank" rel="noopener noreferrer" hidden>Open Portainer ↗</a></div><p class="sub">Read-only Docker inventory for this host. Container management stays in Portainer.</p><div id="portainer-content"></div></div></section></div>
+<div id="tab-runners" class="grid" hidden><section class="card wide"><h2>GitHub runners</h2><div class="body"><div class="runners-heading"><p id="runners-status" class="runners-status">Loading runner utilization…</p></div><p class="sub">Self-hosted GitHub Actions runners on this host: how busy they are, how many jobs ran, and the CPU, memory and GPU they used.</p><div id="runners-content"></div></div></section></div>
 <div id="tab-storage" hidden>
       <section class="card storage-intro"><h2>Storage</h2>
         <p class="storage-note">See what’s using each drive. Categories estimate Models, Photos, Backups and more from filenames and folders. Expand a category to see its largest contributors.</p>
@@ -1488,6 +1492,14 @@ async function refresh() {
       $("status").textContent = "Containers · latest snapshot";
       return;
     }
+    if (state.tab === "runners") {
+      [state.metrics, state.latest] = await Promise.all([getJSON("/hardware/api/metrics"), getJSON("/hardware/api/latest")]);
+      renderSummary();
+      applyVisibility();
+      await window.neofandRunnersRefresh?.();
+      $("status").textContent = "Runners · latest snapshot";
+      return;
+    }
     if (state.tab === "storage") {
       await window.neofandStorageRefresh();
       $("status").textContent = "Storage · latest snapshot";
@@ -1582,6 +1594,7 @@ const CARD_REQS = {
 /* Cards with no chart, keyed by the element id of their content host. */
 const SECTION_REQS = {
   'portainer-content': () => window.neofandPortainerAvailable !== false,
+  'runners-content': () => window.neofandRunnersAvailable !== false,
   summary:  () => state.metrics.length > 0,
   headroom: () => zones().length > 0,
   units:    () => !state.svc || state.svc.units.length > 0,
@@ -1618,7 +1631,7 @@ function applyVisibility() {
 }
 
 /* nav */
-const TABS = ["overview", "power", "thermal", "sensors", "storage", "errors", "services", "boot", "portainer", "updates"];
+const TABS = ["overview", "power", "thermal", "sensors", "storage", "errors", "services", "boot", "portainer", "runners", "updates"];
 function selectTab(name) {
   state.tab = name;
   if(state.ranges[name])$("range").value=String(state.ranges[name]);

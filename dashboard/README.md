@@ -8,6 +8,7 @@ This directory is the source of the separate Portainer `neofand` dashboard stack
 
 ## Files
 
+- `runner_collect.py`, `assets/runners.js` and `assets/runners.css`: the Runners page, showing GitHub Actions runner utilization, jobs, peak concurrency, CPU, memory and GPU. See [RUNNERS.md](RUNNERS.md).
 - `index.html`: dashboard, charts, and two annotated chassis panels. The former raw sensor-reading section is removed.
 - `assets/sensor-diagram.js`: updates the callouts and utilization bars from `/api/latest`, plus the independent host-memory snapshot.
 - `assets/sensor-diagram.css`: engineering diagram layout and responsive reading cards.

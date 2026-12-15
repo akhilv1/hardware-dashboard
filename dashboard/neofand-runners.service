@@ -1,0 +1,26 @@
+[Unit]
+Description=Read-only GitHub Actions runner utilization for the hardware dashboard
+After=docker.service
+[Service]
+Type=oneshot
+User=neo
+ExecStart=/usr/bin/python3 -B /home/neo/services/neofand-dashboard/runner_collect.py /home/neo/services/neofand-dashboard/telemetry/runners.json
+TimeoutStartSec=75
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+# nvidia-smi needs the NVIDIA control/GPU nodes to list compute processes; nothing else.
+PrivateDevices=false
+DevicePolicy=closed
+DeviceAllow=char-nvidia-frontend rw
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/home/neo/services/neofand-dashboard/telemetry
+TasksMax=48
+MemoryMax=192M
+UMask=0022
