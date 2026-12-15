@@ -38,6 +38,12 @@ Callout text and spacing use container-relative `clamp()` sizes with explicit mi
 
 The lower-left footer shows deployed source metadata and the latest recorded telemetry timestamp (the maximum `ts` from `/api/latest`, not the time an HTTP request completed). Deadband logging can leave unchanged channels with older timestamps. Live status requires a successful recent snapshot; stale samples and failed requests show Delayed or Disconnected.
 
+## Caching
+
+`assets/cache.js` loads first and wraps `fetch` for `/hardware/api/*`. When the page opens, it draws from the last saved responses (browser Cache Storage, kept up to seven days) while the live requests run. A single `chassisdeck:fresh` event then redraws with live data. Readings keep their own sample timestamps, so saved copies show as Delayed rather than current. After startup, readings are live as before. The exceptions are the slow channel catalogue (`/api/metrics`), which is reused for 10 minutes, and chart history (`/api/series`), which is reused for one bucket width. The Updates API is never cached.
+
+The Caddyfiles compress responses (zstd/gzip) and set browser caching. The page is revalidated on every load. Versioned assets (`?v=`) are kept for a year. Release builds replace every `?v=` with the file's content hash, so a changed file always gets a new URL. Unversioned images are kept for a day, and `build-info.json` is never cached.
+
 ## Deployment
 
 The deployed source directory is `/home/neo/services/neofand-dashboard`. Portainer owns the `neofand` stack (endpoint 1, stack ID 9). Copy this directory's page, assets, and Caddyfile there, then apply `compose.yaml` through the stack editor. Its volumes mount the page and assets read-only; the host systemd service continues collecting telemetry and controlling fans.

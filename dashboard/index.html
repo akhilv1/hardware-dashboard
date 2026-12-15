@@ -301,6 +301,7 @@
     main { padding: 12px; }
   }
 </style>
+<script src="/hardware/assets/cache.js?v=20261215-1"></script>
 <link rel="stylesheet" href="/hardware/assets/sensor-diagram.css?v=20261104-7">
 <link rel="stylesheet" href="/hardware/assets/runtime.css?v=20261104-7">
 <script src="/hardware/assets/runtime.js?v=20261105-2" defer></script>
@@ -1711,6 +1712,8 @@ window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(refr
 const requestedTab = location.hash.slice(1);
 selectTab(TABS.includes(requestedTab)?requestedTab:"overview");
 refresh();
+// Startup drew saved readings (assets/cache.js); redraw once the live ones are in.
+window.addEventListener("chassisdeck:fresh", () => refresh());
 try {
   const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
   if (mq) {
