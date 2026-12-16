@@ -43,6 +43,15 @@ NEOFAND_RUNNER_SOURCES=ssh:runner-vm-1,ssh:runner-vm-2
 - GPU readings come only from this host's `nvidia-smi`. Runners on a remote host without an NVIDIA device show GPU access `none`.
 - If one host cannot be reached, the others are still collected and the page shows a warning; jobs open on the unreachable host are kept, not marked interrupted. If no source can be read, the previous snapshot is kept and marked stale.
 - A runner with the same name in the same pool on two sources (for example while moving runners into a VM) is counted once, preferring the running copy.
+- Each remote host gets an equal share of a 55-second SSH budget per run, so one stalled host cannot starve the others.
+
+To limit the collector's network access to the hosts it reads, add a drop-in (`systemctl edit neofand-runners.service`) with your own addresses:
+
+```ini
+[Service]
+IPAddressDeny=any
+IPAddressAllow=localhost 192.0.2.0/24
+```
 
 ## Install on a Docker host
 

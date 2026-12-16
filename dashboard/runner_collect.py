@@ -67,8 +67,31 @@ SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHos
                '-o', 'ControlPath=none', '-o', 'UpdateHostKeys=no', '-o', 'ClearAllForwardings=yes',
                '-o', 'ForwardAgent=no', '-o', 'IdentitiesOnly=yes', '-T')
 RUN_BUDGET = 55  # Seconds for all SSH reads in one run; the unit's TimeoutStartSec is 75.
+# Each remote source gets its own slice for discovery and for log reads, so one stalled host
+# cannot use up the time of the others.
 MAX_INT = 2**62
 _deadline = [None]
+_slices = {}
+
+
+def plan_budget(source_list, start=None):
+    """Give each remote source an equal slice of the run budget, per phase (discovery, logs)."""
+    start = time.monotonic() if start is None else start
+    remote = [s for s in source_list if s != 'local']
+    _slices.clear()
+    if not remote:
+        _deadline[0] = None
+        return
+    part = RUN_BUDGET / 2 / len(remote)
+    for phase, offset in (('discover', 0), ('logs', RUN_BUDGET / 2)):
+        for i, source in enumerate(remote):
+            _slices[(source, phase)] = start + offset + part * (i + 1)
+
+
+def budget(source, phase):
+    """Set the SSH deadline for this source and phase (no-op for local)."""
+    if source != 'local':
+        _deadline[0] = _slices.get((source, phase), _deadline[0])
 # Fixed remote probe: cgroup v2 counters for the given container IDs, then host CPU count,
 # memory size and whether an NVIDIA device exists. IDs are validated as 64 hex characters.
 REMOTE_PROBE = (
@@ -81,7 +104,7 @@ REMOTE_PROBE = (
 
 # ---------------------------------------------------------------- host reads
 
-def docker(*args, limit=4 * 1024 * 1024):
+def docker(*args, limit=4 * 1024 * 1024, raw=False):
     # Explicit local socket: never follow DOCKER_HOST/context to another machine.
     with tempfile.TemporaryFile() as output:
         subprocess.run(['docker', '--host', 'unix:///var/run/docker.sock', *args], stdout=output,
@@ -90,7 +113,8 @@ def docker(*args, limit=4 * 1024 * 1024):
         if output.tell() > limit:
             raise ValueError('Docker output exceeds size limit')
         output.seek(0)
-        return output.read().decode(errors='replace')
+        data = output.read()
+        return data if raw else data.decode(errors='replace')
 
 
 def sources(spec=None):
@@ -103,7 +127,7 @@ def sources(spec=None):
     return found or ['local']
 
 
-def ssh(host, command, limit=4 * 1024 * 1024, timeout=20):
+def ssh(host, command, limit=4 * 1024 * 1024, timeout=20, raw=False):
     """Run one remote command; stop it as soon as it exceeds `limit` bytes or the run's time budget."""
     import selectors
     end = time.monotonic() + timeout
@@ -138,14 +162,15 @@ def ssh(host, command, limit=4 * 1024 * 1024, timeout=20):
         proc.stdout.close()
     if code != 0:
         raise subprocess.CalledProcessError(code, 'ssh')
-    return b''.join(chunks).decode(errors='replace')
+    data = b''.join(chunks)
+    return data if raw else data.decode(errors='replace')
 
 
-def source_docker(source, *args, limit=4 * 1024 * 1024):
+def source_docker(source, *args, limit=4 * 1024 * 1024, raw=False):
     if source == 'local':
-        return docker(*args, limit=limit)
+        return docker(*args, limit=limit, raw=raw)
     command = shlex.join(['docker', *args]) + (' 2>&1' if args[:1] == ('logs',) else ' 2>/dev/null')
-    return ssh(source[4:], command, limit=limit)
+    return ssh(source[4:], command, limit=limit, raw=raw)
 
 
 def bounded(value, lo=0, hi=MAX_INT):
@@ -264,7 +289,10 @@ def clean_name(text):
 def parse_logs(text, after_ns=0):
     """Allowlisted runner events newer than after_ns: (ns, kind, name, result)."""
     events = []
-    for raw in io.StringIO(text):
+    # Bytes are decoded one line at a time, so a large log never exists as one decoded string.
+    for raw in (io.BytesIO(text) if isinstance(text, bytes) else io.StringIO(text)):
+        if isinstance(raw, bytes):
+            raw = raw.decode(errors='replace')
         match = LINE.match(raw.rstrip('\n'))
         if not match:
             continue
@@ -377,9 +405,10 @@ def collect(db, now=None, cgroup_root=Path('/sys/fs/cgroup'), source_list=None):
     warnings = []
     source_list = source_list or sources()
     runners, failed, counters, cpus, mems, no_gpu = [], set(), {}, [], [], set()
-    _deadline[0] = time.monotonic() + RUN_BUDGET
+    plan_budget(source_list)
     known_ids = {row[0] for row in db.execute('SELECT id FROM containers')}
     for source in source_list:
+        budget(source, 'discover')
         try:
             found = discover(source)
             if source == 'local':
@@ -402,6 +431,11 @@ def collect(db, now=None, cgroup_root=Path('/sys/fs/cgroup'), source_list=None):
     if failed and len(failed) == len(source_list):
         raise OSError('No runner source could be read')
     # The same runner name in the same pool on two hosts (e.g. after a move): keep the running one.
+    # An ID claimed by two sources belongs to the first source listed (local first when present).
+    first_by_id = {}
+    for r in runners:
+        first_by_id.setdefault(r['id'], r)
+    runners = [r for r in runners if first_by_id[r['id']] is r]
     # Prefer the running copy, then the copy already tracked, then the most recently started.
     runners.sort(key=lambda r: (r['running'], r['id'] in known_ids, r['started_at'] or ''), reverse=True)
     unique, ids_seen = {}, set()
@@ -462,7 +496,8 @@ def collect(db, now=None, cgroup_root=Path('/sys/fs/cgroup'), source_list=None):
             # First sight backfills at most the summary horizon; later runs read only new lines.
             start_ns = cursor or int((now - 31 * 86400) * 1e9)
             since = ['--since', f'{start_ns // 10**9}.{start_ns % 10**9:09d}']
-            events = parse_logs(source_docker(r['source'], 'logs', '--timestamps', *since, r['id'], limit=16 * 1024 * 1024), cursor)
+            budget(r['source'], 'logs')
+            events = parse_logs(source_docker(r['source'], 'logs', '--timestamps', *since, r['id'], limit=16 * 1024 * 1024, raw=True), cursor)
         except Exception:
             warnings.append('Some runner logs could not be read; job timing may be incomplete.')
         if r['source'] == 'local':

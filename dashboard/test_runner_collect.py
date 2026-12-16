@@ -41,7 +41,9 @@ class FakeHost:
         (path / 'cpu.stat').write_text(f'usage_usec {usec}\nuser_usec {usec}\nsystem_usec 0\n')
         (path / 'memory.current').write_text(f'{memory}\n')
 
-    def docker(self, *args, limit=None):
+    def docker(self, *args, limit=None, raw=False):
+        if raw:
+            return self.docker(*args, limit=limit).encode()
         if args[0] == 'ps':
             rows = [dict(id=cid, name=f"{r['project']}-{r['service']}-1", state='running' if r['running'] else 'exited',
                          project=r['project'], service=r['service']) for cid, r in self.runners.items()]
@@ -253,7 +255,9 @@ class RemoteSourceTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def ssh(self, host, command, limit=None, timeout=20):
+    def ssh(self, host, command, limit=None, timeout=20, raw=False):
+        if raw:
+            return self.ssh(host, command, limit=limit, timeout=timeout).encode()
         import shlex
         self.calls.append((host, command))
         if not self.remote_up:
@@ -328,8 +332,10 @@ class RemoteSourceTests(unittest.TestCase):
         self.local.add('c' * 64, service='runner-2', project='pool-local')
         self.remote.add(a, project='pool-vm')
         real = self.remote.docker
-        def hostile(*args, limit=None):
-            out = real(*args, limit=limit)
+        def hostile(*args, limit=None, raw=False):
+            out = real(*args, limit=limit, raw=raw)
+            if raw:
+                return out
             if args[0] == 'ps':
                 return out + '\n[1,2]\n{"id": 5}\n' + '[' * 5000 + ']' * 5000 + '\n{"id":"' + 'a' * 64 + '","service":"other"}'
             if args[0] == 'inspect':
@@ -356,6 +362,26 @@ class RemoteSourceTests(unittest.TestCase):
         self.remote_up = False
         d = self.run_at(T0, 'local,ssh:vm1')
         self.assertEqual((d['host_cpus'], d['host_memory_bytes']), (None, None))
+
+    def test_logs_parse_from_bytes_line_by_line(self):
+        data = (line(T0, 'Running job: build \U0001f680') + '\n' + line(T0 + 9, 'Job build \U0001f680 completed with result: Succeeded')).encode()
+        events = rc.parse_logs(data)
+        self.assertEqual([e[1] for e in events], ['start', 'finish'])
+
+    def test_budget_slices_are_per_source(self):
+        rc.plan_budget(['local', 'ssh:a', 'ssh:b'], start=0)
+        rc.budget('ssh:a', 'discover'); a = rc._deadline[0]
+        rc.budget('ssh:b', 'discover'); b = rc._deadline[0]
+        rc.budget('ssh:b', 'logs'); c = rc._deadline[0]
+        self.assertEqual((a, b, c), (rc.RUN_BUDGET / 4, rc.RUN_BUDGET / 2, rc.RUN_BUDGET))
+
+    def test_id_claimed_by_two_sources_belongs_to_the_first(self):
+        a = 'a' * 64
+        self.local.add(a, service='runner-1', project='pool-local')
+        self.remote.add(a, service='runner-9', project='pool-vm')
+        self.remote.runners[a]['started_at'] = '2099-01-01T00:00:00Z'
+        d = self.run_at(T0, 'local,ssh:vm1')
+        self.assertEqual([r['pool'] for r in d['runners']], ['pool-local'])
 
 
 if __name__ == '__main__':
