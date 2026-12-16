@@ -23,6 +23,7 @@ No GitHub API token is used, so queued jobs that never reached this host are not
 visible. Missing readings stay null rather than becoming zero.
 """
 import calendar
+import io
 import json
 import math
 import os
@@ -59,10 +60,15 @@ START = re.compile(r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ: Running job: (.{1,400})$'
 FINISH = re.compile(r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ: Job (.{1,400}) completed with result: (\w{1,20})$')
 LISTEN = re.compile(r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ: Listening for Jobs$')
 SCOPE = re.compile(r'(?:docker-|/docker/)([0-9a-f]{64})(?:\.scope)?')
-SOURCE = re.compile(r'^(?:local|ssh:[A-Za-z0-9][A-Za-z0-9._-]{0,62})$')
+SOURCE = re.compile(r'(?:local|ssh:[A-Za-z0-9][A-Za-z0-9._-]{0,62})')
 CONTAINER_ID = re.compile(r'^[0-9a-f]{64}$')
 SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=yes',
-               '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2', '-T')
+               '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2', '-o', 'ControlMaster=no',
+               '-o', 'ControlPath=none', '-o', 'UpdateHostKeys=no', '-o', 'ClearAllForwardings=yes',
+               '-o', 'ForwardAgent=no', '-o', 'IdentitiesOnly=yes', '-T')
+RUN_BUDGET = 55  # Seconds for all SSH reads in one run; the unit's TimeoutStartSec is 75.
+MAX_INT = 2**62
+_deadline = [None]
 # Fixed remote probe: cgroup v2 counters for the given container IDs, then host CPU count,
 # memory size and whether an NVIDIA device exists. IDs are validated as 64 hex characters.
 REMOTE_PROBE = (
@@ -92,19 +98,47 @@ def sources(spec=None):
     spec = os.environ.get('NEOFAND_RUNNER_SOURCES', 'local') if spec is None else spec
     found = []
     for item in (part.strip() for part in spec.split(',')):
-        if item and SOURCE.match(item) and item not in found:
+        if item and SOURCE.fullmatch(item) and item not in found:
             found.append(item)
     return found or ['local']
 
 
 def ssh(host, command, limit=4 * 1024 * 1024, timeout=20):
-    with tempfile.TemporaryFile() as output:
-        subprocess.run(['ssh', *SSH_OPTIONS, host, '--', command], stdin=subprocess.DEVNULL, stdout=output,
-                       stderr=subprocess.DEVNULL, timeout=timeout, check=True)
-        if output.tell() > limit:
-            raise ValueError('SSH output exceeds size limit')
-        output.seek(0)
-        return output.read().decode(errors='replace')
+    """Run one remote command; stop it as soon as it exceeds `limit` bytes or the run's time budget."""
+    import selectors
+    end = time.monotonic() + timeout
+    if _deadline[0] is not None:
+        end = min(end, _deadline[0])
+    if end - time.monotonic() <= 0:
+        raise subprocess.TimeoutExpired('ssh', 0)
+    proc = subprocess.Popen(['ssh', *SSH_OPTIONS, host, '--', command], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    chunks, size = [], 0
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired('ssh', timeout)
+                if not sel.select(left):
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > limit:
+                    raise ValueError('SSH output exceeds size limit')
+                chunks.append(chunk)
+        code = proc.wait(timeout=max(0.1, end - time.monotonic()))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+    if code != 0:
+        raise subprocess.CalledProcessError(code, 'ssh')
+    return b''.join(chunks).decode(errors='replace')
 
 
 def source_docker(source, *args, limit=4 * 1024 * 1024):
@@ -112,6 +146,28 @@ def source_docker(source, *args, limit=4 * 1024 * 1024):
         return docker(*args, limit=limit)
     command = shlex.join(['docker', *args]) + (' 2>&1' if args[:1] == ('logs',) else ' 2>/dev/null')
     return ssh(source[4:], command, limit=limit)
+
+
+def bounded(value, lo=0, hi=MAX_INT):
+    """An int within [lo, hi], else None (remote output is not trusted)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and lo <= value <= hi else None
+
+
+def clean_rows(text):
+    """JSON objects from Docker's one-per-line output; anything malformed is dropped."""
+    rows = []
+    for line in text.splitlines():
+        try:
+            row = json.loads(line) if line and len(line) < 65536 else None
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict) and isinstance(row.get('id'), str) and CONTAINER_ID.match(row['id']):
+            rows.append({k: v for k, v in row.items() if isinstance(v, (str, int, bool)) or v is None})
+    return rows
+
+
+def as_text(value, default=None):
+    return value[:200] if isinstance(value, str) else default
 
 
 def remote_probe(source, ids):
@@ -123,11 +179,11 @@ def remote_probe(source, ids):
         parts = line.split()
         try:
             if parts[0] == 'cg' and len(parts) == 4 and CONTAINER_ID.match(parts[1]):
-                counters[parts[1]] = tuple(None if v == '-' else int(v) for v in parts[2:])
+                counters[parts[1]] = tuple(None if v == '-' else bounded(int(v)) for v in parts[2:])
             elif parts[0] == 'cpus' and len(parts) == 2:
-                cpus = int(parts[1])
+                cpus = bounded(int(parts[1]), 1, 4096)
             elif parts[0] == 'mem' and len(parts) == 2:
-                mem = int(parts[1]) * 1024
+                mem = bounded(int(parts[1]) * 1024)
             elif parts[:2] == ['gpu', 'yes']:
                 has_gpu = True
         except (IndexError, ValueError):
@@ -208,8 +264,8 @@ def clean_name(text):
 def parse_logs(text, after_ns=0):
     """Allowlisted runner events newer than after_ns: (ns, kind, name, result)."""
     events = []
-    for raw in text.splitlines():
-        match = LINE.match(raw)
+    for raw in io.StringIO(text):
+        match = LINE.match(raw.rstrip('\n'))
         if not match:
             continue
         stamp, fraction, message = match.groups()
@@ -261,19 +317,34 @@ def open_db(path):
 
 # ---------------------------------------------------------------- collection
 
+def inspected(d):
+    """Typed fields from one `docker inspect` row."""
+    return dict(id=d['id'], running=d.get('running') is True, started_at=as_text(d.get('started_at')),
+                network_mode=as_text(d.get('network_mode'), ''),
+                nano_cpus=bounded(d.get('nano_cpus')) or 0, cpu_quota=bounded(d.get('cpu_quota')) or 0,
+                cpu_period=bounded(d.get('cpu_period')) or 0, memory=bounded(d.get('memory')) or 0,
+                privileged=d.get('privileged') is True, device_requests=bounded(d.get('device_requests')) or 0,
+                devices=bounded(d.get('devices')) or 0)
+
+
 def discover(source='local'):
-    rows = [json.loads(line) for line in source_docker(source, 'ps', '--all', '--no-trunc', '--format', PS_FORMAT).splitlines() if line]
+    rows, seen = [], set()
+    for row in clean_rows(source_docker(source, 'ps', '--all', '--no-trunc', '--format', PS_FORMAT)):
+        if row['id'] not in seen:
+            seen.add(row['id'])
+            rows.append(dict(id=row['id'], name=as_text(row.get('name'), ''), project=as_text(row.get('project')),
+                             service=as_text(row.get('service'))))
     runners = [r for r in rows if SERVICE_PATTERN.match(r.get('service') or '') or
                (not r.get('service') and SERVICE_PATTERN.match(r.get('name') or ''))][:MAX_RUNNERS]
-    ids = [r['id'] for r in runners if re.fullmatch('[0-9a-f]{64}', r.get('id', ''))]
-    details = {d['id']: d for d in (json.loads(line) for line in source_docker(source, 'inspect', '--format', INSPECT_FORMAT, *ids).splitlines() if line)} if ids else {}
+    ids = [r['id'] for r in runners]
+    details = {d['id']: inspected(d) for d in clean_rows(source_docker(source, 'inspect', '--format', INSPECT_FORMAT, *ids))} if ids else {}
     sidecars = {}
     for d in details.values():
         mode = d.get('network_mode') or ''
         if mode.startswith('container:'):
             sidecars[d['id']] = mode.split(':', 1)[1]
     sidecar_ids = sorted({s for s in sidecars.values() if re.fullmatch('[0-9a-f]{64}', s)})
-    sidecar_details = {d['id']: d for d in (json.loads(line) for line in source_docker(source, 'inspect', '--format', INSPECT_FORMAT, *sidecar_ids).splitlines() if line)} if sidecar_ids else {}
+    sidecar_details = {d['id']: inspected(d) for d in clean_rows(source_docker(source, 'inspect', '--format', INSPECT_FORMAT, *sidecar_ids))} if sidecar_ids else {}
     found = []
     for r in runners:
         d = details.get(r['id'])
@@ -306,6 +377,8 @@ def collect(db, now=None, cgroup_root=Path('/sys/fs/cgroup'), source_list=None):
     warnings = []
     source_list = source_list or sources()
     runners, failed, counters, cpus, mems, no_gpu = [], set(), {}, [], [], set()
+    _deadline[0] = time.monotonic() + RUN_BUDGET
+    known_ids = {row[0] for row in db.execute('SELECT id FROM containers')}
     for source in source_list:
         try:
             found = discover(source)
@@ -321,7 +394,7 @@ def collect(db, now=None, cgroup_root=Path('/sys/fs/cgroup'), source_list=None):
                 if not has_gpu:
                     no_gpu.add(source)
             runners += found
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except Exception:
             if len(source_list) == 1:
                 raise
             failed.add(source)
@@ -329,15 +402,20 @@ def collect(db, now=None, cgroup_root=Path('/sys/fs/cgroup'), source_list=None):
     if failed and len(failed) == len(source_list):
         raise OSError('No runner source could be read')
     # The same runner name in the same pool on two hosts (e.g. after a move): keep the running one.
-    runners.sort(key=lambda r: (not r['running'], r['started_at'] or ''), reverse=False)
-    unique = {}
+    # Prefer the running copy, then the copy already tracked, then the most recently started.
+    runners.sort(key=lambda r: (r['running'], r['id'] in known_ids, r['started_at'] or ''), reverse=True)
+    unique, ids_seen = {}, set()
     for r in runners:
-        unique.setdefault((r['runner'], r['pool']), r)
+        if r['id'] not in ids_seen:
+            ids_seen.add(r['id'])
+            unique.setdefault((r['runner'], r['pool']), r)
     runners = list(unique.values())
     for r in runners:
         if r['source'] in no_gpu:
             r['gpu_access'] = 'none'
-    CAPACITY.update(cpus=sum(cpus) if cpus and all(cpus) else None, memory=sum(mems) if mems and all(mems) else None,
+    # Capacity is unknown, not smaller, while any host is unreadable.
+    CAPACITY.update(cpus=sum(cpus) if cpus and all(cpus) and not failed else None,
+                    memory=sum(mems) if mems and all(mems) and not failed else None,
                     label='local-docker' if source_list == ['local'] else 'docker')
     gpu = gpu_processes() if 'local' in source_list else {}
     known = {row['id']: dict(row) for row in db.execute('SELECT * FROM containers')}
@@ -349,7 +427,7 @@ def collect(db, now=None, cgroup_root=Path('/sys/fs/cgroup'), source_list=None):
         state = known.get(r['id'])
         # A recreated container replaces the previous one for the same runner: close its open job.
         for old in by_key.get(r['runner'] + '\0' + r['pool'], []):
-            if old['id'] != r['id']:
+            if old['id'] != r['id'] and old.get('source', 'local') not in failed:
                 if old['open_job']:
                     db.execute("UPDATE jobs SET finished=?, result='Interrupted' WHERE id=? AND finished IS NULL",
                                (old['last_sample'] or now, old['open_job']))
@@ -385,7 +463,7 @@ def collect(db, now=None, cgroup_root=Path('/sys/fs/cgroup'), source_list=None):
             start_ns = cursor or int((now - 31 * 86400) * 1e9)
             since = ['--since', f'{start_ns // 10**9}.{start_ns % 10**9:09d}']
             events = parse_logs(source_docker(r['source'], 'logs', '--timestamps', *since, r['id'], limit=16 * 1024 * 1024), cursor)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except Exception:
             warnings.append('Some runner logs could not be read; job timing may be incomplete.')
         if r['source'] == 'local':
             read = lambda ident: read_cgroup(ident, cgroup_root)
@@ -753,7 +831,7 @@ def main(path):
             data = summarise(db, live, gpu, warnings)
         finally:
             db.close()
-    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError):
+    except Exception:  # Any failure: keep the last snapshot, marked stale.
         # Keep the last useful summary, without exposing raw command or database errors.
         try:
             if path.is_symlink():

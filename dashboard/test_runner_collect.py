@@ -323,6 +323,40 @@ class RemoteSourceTests(unittest.TestCase):
         d = self.run_at(T0, 'local,ssh:vm1')
         self.assertEqual([(r['runner'], r['state']) for r in d['runners']], [('runner-1', 'running')])
 
+    def test_hostile_remote_output_is_dropped_not_fatal(self):
+        a = 'a' * 64
+        self.local.add('c' * 64, service='runner-2', project='pool-local')
+        self.remote.add(a, project='pool-vm')
+        real = self.remote.docker
+        def hostile(*args, limit=None):
+            out = real(*args, limit=limit)
+            if args[0] == 'ps':
+                return out + '\n[1,2]\n{"id": 5}\n' + '[' * 5000 + ']' * 5000 + '\n{"id":"' + 'a' * 64 + '","service":"other"}'
+            if args[0] == 'inspect':
+                return out.replace('"started_at": "2027-01-15T00:00:00Z"', '"started_at": 7').replace('"memory": 1073741824', '"memory": "x"')
+            return out
+        self.remote.docker = hostile
+        self.remote.cpu(a, 10**30, -5)
+        d = self.run_at(T0, 'local,ssh:vm1')
+        self.assertEqual(sorted(r['pool'] for r in d['runners']), ['pool-local', 'pool-vm'])
+        self.assertEqual(d['status'], 'ok')
+
+    def test_failed_host_copy_is_not_replaced_by_another_hosts_copy(self):
+        a, b = 'a' * 64, 'd' * 64
+        self.remote.add(a, project='pool')
+        self.remote.runners[a]['logs'] = [line(T0 + 5, 'Running job: build')]
+        self.run_at(T0 + 10, 'local,ssh:vm1')
+        self.local.add(b, project='pool')
+        self.remote_up = False
+        self.run_at(T0 + 40, 'local,ssh:vm1')
+        self.assertEqual(tuple(self.db.execute('SELECT finished, result FROM jobs').fetchone()), (None, None))
+
+    def test_capacity_unknown_while_a_host_is_down(self):
+        self.local.add('c' * 64, project='pool-local')
+        self.remote_up = False
+        d = self.run_at(T0, 'local,ssh:vm1')
+        self.assertEqual((d['host_cpus'], d['host_memory_bytes']), (None, None))
+
 
 if __name__ == '__main__':
     unittest.main()
