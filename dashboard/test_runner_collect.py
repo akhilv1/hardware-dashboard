@@ -41,7 +41,9 @@ class FakeHost:
         (path / 'cpu.stat').write_text(f'usage_usec {usec}\nuser_usec {usec}\nsystem_usec 0\n')
         (path / 'memory.current').write_text(f'{memory}\n')
 
-    def docker(self, *args, limit=None):
+    def docker(self, *args, limit=None, raw=False):
+        if raw:
+            return self.docker(*args, limit=limit).encode()
         if args[0] == 'ps':
             rows = [dict(id=cid, name=f"{r['project']}-{r['service']}-1", state='running' if r['running'] else 'exited',
                          project=r['project'], service=r['service']) for cid, r in self.runners.items()]
@@ -234,6 +236,152 @@ class RunnerCollectorTests(unittest.TestCase):
             self.assertEqual((d['timestamp'], d['status']), (123, 'unavailable'))
             self.assertNotIn('private socket error', json.dumps(d))
             self.assertEqual(oct((Path(temp) / 'runners.sqlite').stat().st_mode & 0o777), '0o600')
+
+
+class RemoteSourceTests(unittest.TestCase):
+    """Runners on other Docker hosts, read over SSH (the ssh() call is faked)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.local = FakeHost(Path(self.tmp.name) / 'local')
+        self.remote = FakeHost(Path(self.tmp.name) / 'remote')
+        self.remote_up = True
+        self.calls = []
+        self.db = rc.open_db(':memory:')
+        for p in (patch('runner_collect.docker', self.local.docker),
+                  patch('runner_collect.gpu_processes', lambda: {}),
+                  patch('runner_collect.ssh', self.ssh)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def ssh(self, host, command, limit=None, timeout=20, raw=False):
+        if raw:
+            return self.ssh(host, command, limit=limit, timeout=timeout).encode()
+        import shlex
+        self.calls.append((host, command))
+        if not self.remote_up:
+            raise rc.subprocess.CalledProcessError(255, 'ssh')
+        self.assertEqual(host, 'vm1')
+        argv = shlex.split(command)
+        if argv[:2] == ['sh', '-c']:
+            self.assertEqual(argv[2], rc.REMOTE_PROBE)
+            out = []
+            for ident in argv[4:]:
+                path = self.remote.root / 'system.slice' / f'docker-{ident}.scope'
+                cpu = (path / 'cpu.stat').read_text().split()[1]
+                mem = (path / 'memory.current').read_text().strip()
+                out.append(f'cg {ident} {cpu} {mem}')
+            return '\n'.join(out + ['cpus 8', 'mem 16384000', 'gpu no'])
+        self.assertEqual(argv[0], 'docker')
+        return self.remote.docker(*[a for a in argv[1:] if a not in ('2>&1', '2>/dev/null')])
+
+    def run_at(self, now, spec):
+        live, gpu, warnings = rc.collect(self.db, now=now, cgroup_root=self.local.root, source_list=rc.sources(spec))
+        return rc.summarise(self.db, live, gpu, warnings, now=now)
+
+    def test_sources_are_validated(self):
+        self.assertEqual(rc.sources(''), ['local'])
+        self.assertEqual(rc.sources('ssh:vm1, local,ssh:vm1,ssh:-oProxyCommand=x,ssh:a b'), ['ssh:vm1', 'local'])
+
+    def test_remote_runner_readings_and_capacity(self):
+        a, side = 'a' * 64, 'b' * 64
+        self.remote.add(a, project='pool-vm', sidecar=side)
+        self.remote.runners[a]['logs'] = [line(T0 + 5, 'Running job: build')]
+        self.run_at(T0, 'ssh:vm1')
+        self.remote.cpu(a, 10_000_000, 100)
+        self.remote.cpu(side, 20_000_000, 200)
+        d = self.run_at(T0 + 30, 'ssh:vm1')
+        r = d['runners'][0]
+        self.assertEqual((r['pool'], r['cpu_cores'], r['mem_bytes'], r['gpu_access']), ('pool-vm', 1.0, 300, 'none'))
+        self.assertEqual((d['host_cpus'], d['host_memory_bytes']), (8, 16384000 * 1024))
+        self.assertTrue(all(c[1].startswith(('docker ', 'sh -c ')) for c in self.calls))
+
+    def test_unreachable_host_keeps_open_jobs(self):
+        a, b = 'a' * 64, 'c' * 64
+        self.local.add(b, service='runner-2', project='pool-local')
+        self.remote.add(a, project='pool-vm')
+        self.remote.runners[a]['logs'] = [line(T0 + 5, 'Running job: build')]
+        self.run_at(T0 + 10, 'local,ssh:vm1')
+        self.remote_up = False
+        d = self.run_at(T0 + 40, 'local,ssh:vm1')
+        self.assertTrue(d['warnings'])
+        job = self.db.execute('SELECT finished, result FROM jobs').fetchone()
+        self.assertEqual(tuple(job), (None, None))
+        self.remote_up = True
+        self.remote.runners[a]['logs'].append(line(T0 + 60, 'Job build completed with result: Succeeded'))
+        self.run_at(T0 + 70, 'local,ssh:vm1')
+        self.assertEqual(self.db.execute('SELECT result FROM jobs').fetchone()[0], 'Succeeded')
+
+    def test_all_sources_failing_raises(self):
+        self.remote_up = False
+        with patch('runner_collect.docker', side_effect=OSError('down')):
+            with self.assertRaises(OSError):
+                self.run_at(T0, 'local,ssh:vm1')
+
+    def test_moved_runner_keeps_the_running_copy(self):
+        old, new = 'a' * 64, 'd' * 64
+        self.local.add(old, project='pool')
+        self.local.runners[old]['running'] = False
+        self.remote.add(new, project='pool')
+        d = self.run_at(T0, 'local,ssh:vm1')
+        self.assertEqual([(r['runner'], r['state']) for r in d['runners']], [('runner-1', 'running')])
+
+    def test_hostile_remote_output_is_dropped_not_fatal(self):
+        a = 'a' * 64
+        self.local.add('c' * 64, service='runner-2', project='pool-local')
+        self.remote.add(a, project='pool-vm')
+        real = self.remote.docker
+        def hostile(*args, limit=None, raw=False):
+            out = real(*args, limit=limit, raw=raw)
+            if raw:
+                return out
+            if args[0] == 'ps':
+                return out + '\n[1,2]\n{"id": 5}\n' + '[' * 5000 + ']' * 5000 + '\n{"id":"' + 'a' * 64 + '","service":"other"}'
+            if args[0] == 'inspect':
+                return out.replace('"started_at": "2027-01-15T00:00:00Z"', '"started_at": 7').replace('"memory": 1073741824', '"memory": "x"')
+            return out
+        self.remote.docker = hostile
+        self.remote.cpu(a, 10**30, -5)
+        d = self.run_at(T0, 'local,ssh:vm1')
+        self.assertEqual(sorted(r['pool'] for r in d['runners']), ['pool-local', 'pool-vm'])
+        self.assertEqual(d['status'], 'ok')
+
+    def test_failed_host_copy_is_not_replaced_by_another_hosts_copy(self):
+        a, b = 'a' * 64, 'd' * 64
+        self.remote.add(a, project='pool')
+        self.remote.runners[a]['logs'] = [line(T0 + 5, 'Running job: build')]
+        self.run_at(T0 + 10, 'local,ssh:vm1')
+        self.local.add(b, project='pool')
+        self.remote_up = False
+        self.run_at(T0 + 40, 'local,ssh:vm1')
+        self.assertEqual(tuple(self.db.execute('SELECT finished, result FROM jobs').fetchone()), (None, None))
+
+    def test_capacity_unknown_while_a_host_is_down(self):
+        self.local.add('c' * 64, project='pool-local')
+        self.remote_up = False
+        d = self.run_at(T0, 'local,ssh:vm1')
+        self.assertEqual((d['host_cpus'], d['host_memory_bytes']), (None, None))
+
+    def test_logs_parse_from_bytes_line_by_line(self):
+        data = (line(T0, 'Running job: build \U0001f680') + '\n' + line(T0 + 9, 'Job build \U0001f680 completed with result: Succeeded')).encode()
+        events = rc.parse_logs(data)
+        self.assertEqual([e[1] for e in events], ['start', 'finish'])
+
+    def test_budget_slices_are_per_source(self):
+        rc.plan_budget(['local', 'ssh:a', 'ssh:b'], start=0)
+        rc.budget('ssh:a', 'discover'); a = rc._deadline[0]
+        rc.budget('ssh:b', 'discover'); b = rc._deadline[0]
+        rc.budget('ssh:b', 'logs'); c = rc._deadline[0]
+        self.assertEqual((a, b, c), (rc.RUN_BUDGET / 4, rc.RUN_BUDGET / 2, rc.RUN_BUDGET))
+
+    def test_id_claimed_by_two_sources_belongs_to_the_first(self):
+        a = 'a' * 64
+        self.local.add(a, service='runner-1', project='pool-local')
+        self.remote.add(a, service='runner-9', project='pool-vm')
+        self.remote.runners[a]['started_at'] = '2099-01-01T00:00:00Z'
+        d = self.run_at(T0, 'local,ssh:vm1')
+        self.assertEqual([r['pool'] for r in d['runners']], ['pool-local'])
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
 # GitHub runner utilization
 
-The Runners page shows how hard self-hosted GitHub Actions runners on a Docker host are working, so you can tell whether the pool is too small, too large or about right:
+The Runners page shows how hard self-hosted GitHub Actions runners on one or more Docker hosts are working, so you can tell whether the pool is too small, too large or about right:
 
 - **Utilization**: busy runner time as a share of online runner time.
 - **Jobs**: completed jobs and their results, the median and p95 job duration, and the job types that use the most CPU.
@@ -28,6 +28,30 @@ Runners are containers whose Compose service name matches `^(gh-|github-)?runner
 Without a GitHub API token the collector cannot see jobs that queued on GitHub but never reached this host. The saturation figure is the local proxy for that: while every runner in a pool is busy, new jobs for that pool wait. Jobs recorded before the collector's first sample have timing but no CPU reading, and show a dash.
 
 A recreated or restarted runner closes the job it was running as `Interrupted`. A job start with no finish before the next start is recorded as `Unknown`.
+
+## Runners on other Docker hosts (VMs)
+
+If the runners live in VMs or on other machines, list them in `NEOFAND_RUNNER_SOURCES`, for example in `/etc/default/neofand-runners` (the unit reads it if present):
+
+```sh
+NEOFAND_RUNNER_SOURCES=ssh:runner-vm-1,ssh:runner-vm-2
+```
+
+`local` is this host's Docker socket and is the default. Each `ssh:<alias>` is a host alias from the service account's `~/.ssh/config`. The collector connects with `BatchMode=yes` and `StrictHostKeyChecking=yes`, so add the host key to `known_hosts` first and use a key without a passphrase that the account can read. On each remote host it runs only `docker ps`, `docker inspect` and `docker logs` (the account there must be allowed to use Docker), plus one fixed read-only shell probe that prints the runners' cgroup counters, the CPU count, the memory size and whether `/dev/nvidia0` exists. Nothing is written remotely.
+
+- CPU and memory capacity on the page become the sum over all sources (for VMs, their vCPUs and RAM).
+- GPU readings come only from this host's `nvidia-smi`. Runners on a remote host without an NVIDIA device show GPU access `none`.
+- If one host cannot be reached, the others are still collected and the page shows a warning; jobs open on the unreachable host are kept, not marked interrupted. If no source can be read, the previous snapshot is kept and marked stale.
+- A runner with the same name in the same pool on two sources (for example while moving runners into a VM) is counted once, preferring the running copy.
+- Each remote host gets an equal share of a 55-second SSH budget per run, so one stalled host cannot starve the others.
+
+To limit the collector's network access to the hosts it reads, add a drop-in (`systemctl edit neofand-runners.service`) with your own addresses:
+
+```ini
+[Service]
+IPAddressDeny=any
+IPAddressAllow=localhost 192.0.2.0/24
+```
 
 ## Install on a Docker host
 
