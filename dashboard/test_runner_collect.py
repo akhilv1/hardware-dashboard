@@ -236,5 +236,93 @@ class RunnerCollectorTests(unittest.TestCase):
             self.assertEqual(oct((Path(temp) / 'runners.sqlite').stat().st_mode & 0o777), '0o600')
 
 
+class RemoteSourceTests(unittest.TestCase):
+    """Runners on other Docker hosts, read over SSH (the ssh() call is faked)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.local = FakeHost(Path(self.tmp.name) / 'local')
+        self.remote = FakeHost(Path(self.tmp.name) / 'remote')
+        self.remote_up = True
+        self.calls = []
+        self.db = rc.open_db(':memory:')
+        for p in (patch('runner_collect.docker', self.local.docker),
+                  patch('runner_collect.gpu_processes', lambda: {}),
+                  patch('runner_collect.ssh', self.ssh)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def ssh(self, host, command, limit=None, timeout=20):
+        import shlex
+        self.calls.append((host, command))
+        if not self.remote_up:
+            raise rc.subprocess.CalledProcessError(255, 'ssh')
+        self.assertEqual(host, 'vm1')
+        argv = shlex.split(command)
+        if argv[:2] == ['sh', '-c']:
+            self.assertEqual(argv[2], rc.REMOTE_PROBE)
+            out = []
+            for ident in argv[4:]:
+                path = self.remote.root / 'system.slice' / f'docker-{ident}.scope'
+                cpu = (path / 'cpu.stat').read_text().split()[1]
+                mem = (path / 'memory.current').read_text().strip()
+                out.append(f'cg {ident} {cpu} {mem}')
+            return '\n'.join(out + ['cpus 8', 'mem 16384000', 'gpu no'])
+        self.assertEqual(argv[0], 'docker')
+        return self.remote.docker(*[a for a in argv[1:] if a not in ('2>&1', '2>/dev/null')])
+
+    def run_at(self, now, spec):
+        live, gpu, warnings = rc.collect(self.db, now=now, cgroup_root=self.local.root, source_list=rc.sources(spec))
+        return rc.summarise(self.db, live, gpu, warnings, now=now)
+
+    def test_sources_are_validated(self):
+        self.assertEqual(rc.sources(''), ['local'])
+        self.assertEqual(rc.sources('ssh:vm1, local,ssh:vm1,ssh:-oProxyCommand=x,ssh:a b'), ['ssh:vm1', 'local'])
+
+    def test_remote_runner_readings_and_capacity(self):
+        a, side = 'a' * 64, 'b' * 64
+        self.remote.add(a, project='pool-vm', sidecar=side)
+        self.remote.runners[a]['logs'] = [line(T0 + 5, 'Running job: build')]
+        self.run_at(T0, 'ssh:vm1')
+        self.remote.cpu(a, 10_000_000, 100)
+        self.remote.cpu(side, 20_000_000, 200)
+        d = self.run_at(T0 + 30, 'ssh:vm1')
+        r = d['runners'][0]
+        self.assertEqual((r['pool'], r['cpu_cores'], r['mem_bytes'], r['gpu_access']), ('pool-vm', 1.0, 300, 'none'))
+        self.assertEqual((d['host_cpus'], d['host_memory_bytes']), (8, 16384000 * 1024))
+        self.assertTrue(all(c[1].startswith(('docker ', 'sh -c ')) for c in self.calls))
+
+    def test_unreachable_host_keeps_open_jobs(self):
+        a, b = 'a' * 64, 'c' * 64
+        self.local.add(b, service='runner-2', project='pool-local')
+        self.remote.add(a, project='pool-vm')
+        self.remote.runners[a]['logs'] = [line(T0 + 5, 'Running job: build')]
+        self.run_at(T0 + 10, 'local,ssh:vm1')
+        self.remote_up = False
+        d = self.run_at(T0 + 40, 'local,ssh:vm1')
+        self.assertTrue(d['warnings'])
+        job = self.db.execute('SELECT finished, result FROM jobs').fetchone()
+        self.assertEqual(tuple(job), (None, None))
+        self.remote_up = True
+        self.remote.runners[a]['logs'].append(line(T0 + 60, 'Job build completed with result: Succeeded'))
+        self.run_at(T0 + 70, 'local,ssh:vm1')
+        self.assertEqual(self.db.execute('SELECT result FROM jobs').fetchone()[0], 'Succeeded')
+
+    def test_all_sources_failing_raises(self):
+        self.remote_up = False
+        with patch('runner_collect.docker', side_effect=OSError('down')):
+            with self.assertRaises(OSError):
+                self.run_at(T0, 'local,ssh:vm1')
+
+    def test_moved_runner_keeps_the_running_copy(self):
+        old, new = 'a' * 64, 'd' * 64
+        self.local.add(old, project='pool')
+        self.local.runners[old]['running'] = False
+        self.remote.add(new, project='pool')
+        d = self.run_at(T0, 'local,ssh:vm1')
+        self.assertEqual([(r['runner'], r['state']) for r in d['runners']], [('runner-1', 'running')])
+
+
 if __name__ == '__main__':
     unittest.main()

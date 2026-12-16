@@ -4,6 +4,8 @@ After=docker.service
 [Service]
 Type=oneshot
 User=neo
+# Optional: NEOFAND_RUNNER_SOURCES=local,ssh:<alias>,... to read runners on other Docker hosts (see RUNNERS.md).
+EnvironmentFile=-/etc/default/neofand-runners
 ExecStart=/usr/bin/python3 -B /home/neo/services/neofand-dashboard/runner_collect.py /home/neo/services/neofand-dashboard/telemetry/runners.json
 TimeoutStartSec=75
 NoNewPrivileges=true
@@ -19,7 +21,8 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 CapabilityBoundingSet=
-RestrictAddressFamilies=AF_UNIX
+# AF_INET/AF_INET6 are used only by ssh, for ssh:<alias> sources.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ReadWritePaths=/home/neo/services/neofand-dashboard/telemetry
 TasksMax=48
 MemoryMax=192M
