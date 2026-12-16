@@ -431,7 +431,7 @@ def collect(db, now=None, cgroup_root=Path('/sys/fs/cgroup'), source_list=None):
     if failed and len(failed) == len(source_list):
         raise OSError('No runner source could be read')
     # The same runner name in the same pool on two hosts (e.g. after a move): keep the running one.
-    # An ID claimed by two sources belongs to the first source listed (local first when present).
+    # An ID claimed by two sources belongs to the one listed first in NEOFAND_RUNNER_SOURCES.
     first_by_id = {}
     for r in runners:
         first_by_id.setdefault(r['id'], r)
@@ -487,6 +487,9 @@ def collect(db, now=None, cgroup_root=Path('/sys/fs/cgroup'), source_list=None):
                        (known[cid]['last_sample'] or now, known[cid]['open_job']))
         db.execute('DELETE FROM containers WHERE id=?', (cid,))
 
+    # Read logs host by host in the configured order, matching the per-host time slices.
+    order = {source: i for i, source in enumerate(source_list)}
+    live.sort(key=lambda r: order.get(r['source'], len(order)))
     pools = {}
     for r in live:
         state = r['state']
